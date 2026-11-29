@@ -2,16 +2,34 @@
 # [FASTAI] Howard, J. & Gugger, S. (2020). fastai: A Layered API for Deep Learning. Information, 11(2), 108.
 # [KOREN]  Koren, Y., Bell, R. & Volinsky, C. (2009). Matrix Factorization Techniques for Recommender Systems. IEEE Computer, 42(8), 30-37.
 
-import torch
-from torch.nn import Module, Embedding
+from fastai.torch_core import Module, set_seed
 from fastai.layers import Embedding, sigmoid_range
+from fastai.collab import CollabDataLoaders, collab_learner
+from fastai.learner import Learner
+from fastai.losses import MSELossFlat
+import pandas as pd
+import numpy as np
+
+# data from API used to train the model
+
+USER = "user_id"
+GAME = "app_id"
+
+# factors that influence model function [FAST]
+
+N_FACTORS = 50 # embedding size used in the course 
+Y_RANGE = (0, 5.5) # top slightly above the max score, since a sigmoid never reaches its upper limit 
+BATCH_SIZE = 64 # batch size 
+VALID_PCT = 0.2 # proportion of the data to use for validation
+SEED = 42 # fixed seed so results can be recreated
+LEARNING_RATE = 5e-3 # learning rate used in the course
+WEIGHT_DECAY = 0.1 # weight decay used in the course 
+EPOCHS = 5 # number of passes through the training data
 
 
-N_FACTORS = 50 # embedding size used in the course [FAST]
-Y_RANGE = (0, 5.5) # top slightly above the max score, since a sigmoid never reaches its upper limit [FAST]
 
 # matrix factorisation model with user and game embeddings and biases.
-class dotProductBias(Module):
+class DotProductBias(Module):
 
     # prediction = user bias + item bias + user factors · item factors which follows the "biased matrix factorisation" model in [KOREN]
 
@@ -26,9 +44,52 @@ class dotProductBias(Module):
 
     def forward(self, x):
         # x is a 2D array of user-game pairs where each row contains a user ID and a game ID [FAST]
-        users = self.user_factors(x[:, 0])
-        games = self.game_factors(x[:, 1])
+        users = self.userFactors(x[:, 0])
+        games = self.gameFactors(x[:, 1])
         result = (users * games).sum(dim=1, keepdim=True) # dot product = taste profile from multiplying vector elements together and summing the result [FAST]
-        result += self.user_bias(x[:, 0]) + self.game_bias(x[:, 1]) # add biases - each bias is one known number per user/game [FAST]
-        return sigmoid_range(result, *self.y_range)
+        result += self.userBias(x[:, 0]) + self.gameBias(x[:, 1]) # add biases - each bias is one known number per user/game [FAST]
+        return sigmoid_range(result, *self.yRange)
 
+# make data loaders for training and validation sets from a ratings DataFrame
+def makeDLs(ratings: pd.DataFrame, validPct=VALID_PCT, seed=SEED, bs=BATCH_SIZE):
+
+    # convert user and game IDs to strings to match the data type expected by fastai
+    ratings = ratings[[USER, GAME, TARGET]].astype({USER: str, GAME: str, TARGET: "float32"})
+
+    # makes a random validation split and turns ids into int codes used to index the embedding tables [FAST]
+    return CollabDataLoaders.from_df(ratings, user_name=USER, item_name=GAME, rating_name=TARGET, valid_pct=validPct, seed=seed, bs=bs)
+
+
+# train the dot product bias model
+def trainDotProductBias(dls, numFactors=N_FACTORS, epochs=EPOCHS, lr=LEARNING_RATE, wd=WEIGHT_DECAY):
+
+    set_seed(SEED, reproducible=True)
+
+    numUsers = len(dls.classes[USER]) # number of unique users in the training set
+    numGames = len(dls.classes[GAME]) # number of unique games 
+
+    model = DotProductBias(numUsers, numGames, numFactors)
+    learn = Learner(dls, model, loss_func=MSELossFlat())
+    learn.fit_one_cycle(epochs, lr, wd=wd)
+    return learn
+
+# train fastais built-in collaborative filtering model
+def trainCollabLearner(dls, epochs=EPOCHS, lr=LEARNING_RATE, wd=WEIGHT_DECAY):
+
+    set_seed(SEED, reproducible=True)
+
+    learn = collab_learner(dls, n_factors=N_FACTORS, y_range=Y_RANGE)
+    learn.fit_one_cycle(epochs, lr, wd=wd)
+    return learn
+
+
+def rmse(learn) -> float:
+    return learn.validate()[0] ** 0.5 # validate()[0] returns the validation loss, which is mean squared error here [FAST]
+
+# predicted engagement scores for a given user and a list of games
+def score(learn, user, appIDs) -> np.ndarray:
+
+    pairs = pd.DataFrame({USER: str(user), GAME: [str(a) for a in appIDs]})
+    dl = learn.dls.test_dl(pairs) # turn ids into codes and split data into batches [FASTAI]
+    preds = learn.get_preds(dl=dl)[0] # run the model, get only predictions and ignore targets
+    return preds.squeeze(-1).numpy()
