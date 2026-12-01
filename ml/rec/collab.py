@@ -9,11 +9,13 @@ from fastai.learner import Learner
 from fastai.losses import MSELossFlat
 import pandas as pd
 import numpy as np
+from torch import nn
 
-# data from API used to train the model
+# column names from training table
 
 USER = "user_id"
 GAME = "app_id"
+TARGET = "engagement"
 
 # factors that influence model function [FAST]
 
@@ -25,7 +27,6 @@ SEED = 42 # fixed seed so results can be recreated
 LEARNING_RATE = 5e-3 # learning rate used in the course
 WEIGHT_DECAY = 0.1 # weight decay used in the course 
 EPOCHS = 5 # number of passes through the training data
-
 
 
 # matrix factorisation model with user and game embeddings and biases.
@@ -47,7 +48,7 @@ class DotProductBias(Module):
         users = self.userFactors(x[:, 0])
         games = self.gameFactors(x[:, 1])
         result = (users * games).sum(dim=1, keepdim=True) # dot product = taste profile from multiplying vector elements together and summing the result [FAST]
-        result += self.userBias(x[:, 0]) + self.gameBias(x[:, 1]) # add biases - each bias is one known number per user/game [FAST]
+        result += self.userBias(x[:, 0]) + self.gameBias(x[:, 1]) # add biases - each bias is one learned number per user/game [FAST]
         return sigmoid_range(result, *self.yRange)
 
 # make data loaders for training and validation sets from a ratings DataFrame
@@ -93,3 +94,26 @@ def score(learn, user, appIDs) -> np.ndarray:
     dl = learn.dls.test_dl(pairs) # turn ids into codes and split data into batches [FASTAI]
     preds = learn.get_preds(dl=dl)[0] # run the model, get only predictions and ignore targets
     return preds.squeeze(-1).numpy()
+
+# recommend candidate games with highest predicted engagement first
+# returns (appID, score) pairs
+def recommend(learn, user, appIDs) -> list:
+    
+    learnedGames = learn.dls.classes[GAME].o2i # lookup of games model was trained on, unknown games are skipped for content-based model
+    candidateGames = [str(a) for a in appIDs if str(a) in learnedGames]
+    scores = score(learn, user, candidateGames)
+
+    pairs = list(zip(candidateGames, scores.tolist()))
+    pairs.sort(key=lambda pair: pair[1], reverse=True) # sort by score, highest first
+
+    return pairs
+
+# games with learned factors most similar to the given game ("Embedding distance") [FAST]
+def similarGames(learn, appID, k=10) -> list:
+    
+    gameFactors  = learn.model.gameFactors.weight # learned factors per game
+    idx = learn.dls.classes[GAME].o2i[str(appID)] 
+    distances = nn.CosineSimilarity(dim=1)(gameFactors, gameFactors[idx][None]) # cosine similarity of all games compared to the given game
+    topk = distances.argsort(descending=True)[1:k+1] # top k, skipping [0] which is the given game
+
+    return [learn.dls.classes[GAME][i] for i in topk]
